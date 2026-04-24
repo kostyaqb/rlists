@@ -1,0 +1,12 @@
+services:
+  rlists-bot:
+    build: .                          # Собирает образ из Dockerfile в текущей папке
+    container_name: rlists-telegram-bot
+    restart: unless-stopped           # Автозапуск после перезагрузки или падения
+    volumes:
+      - ./config.json:/app/config.json:ro  # Монтирует конфиг (только чтение внутри контейнера)
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"               # Макс. размер одного лог-файла
+        max-file: "3"                 # Хранить последние 3 файла (старые удаляются)
