@@ -1,242 +1,358 @@
+import email
+import html
 import imaplib
 import json
-import email
-import time
+import logging
 import os
-import fitz  # PyMuPDF
 import re
-import requests
+import sqlite3
+import time
+from contextlib import contextmanager, closing
 from email.header import decode_header
+from pathlib import Path
+
+import fitz  # PyMuPDF
+import requests
+
+LOG = logging.getLogger("rlists")
+POLL_INTERVAL = 10
+RETRY_INTERVAL = 30
+MAX_RETRY_INTERVAL = 300
+IMAP_TIMEOUT = 30
+TELEGRAM_TIMEOUT = (10, 60)
+
 
 def load_config():
-    with open('config.json', 'r', encoding='utf-8') as f:
-        return json.load(f)
+    with open("config.json", encoding="utf-8") as f:
+        config = json.load(f)
+    for key in ("email", "password", "folder", "bot_token", "chat_id"):
+        if key not in config or not str(config[key] or "").strip():
+            raise ValueError(f"Не заполнен параметр {key}")
+    return config
 
-def connect_mail():
-    config = load_config()
-    email_addr = config['email']
-    password = config['password']
-    folder = config['folder']
 
+class MailboxError(imaplib.IMAP4.error):
+    """An IMAP error with a safe, credential-free diagnostic."""
+
+
+def check_imap(result, command):
+    status, data = result
+    if status != "OK":
+        raise MailboxError(f"Ошибка IMAP: {command}")
+    return data
+
+
+@contextmanager
+def connect_mail(config):
+    mail = imaplib.IMAP4_SSL("imap.mail.ru", 993, timeout=IMAP_TIMEOUT)
     try:
-        mail = imaplib.IMAP4_SSL('imap.mail.ru', 993)
-        mail.login(email_addr, password)
-        print("✅ Успешно подключились к почте")
+        try:
+            check_imap(mail.login(config["email"], config["password"]), "LOGIN")
+        except imaplib.IMAP4.error:
+            raise MailboxError("Не удалось войти в IMAP (LOGIN)") from None
+        # imaplib expects an IMAP mailbox name, as in the previous config.
+        folder = config["folder"]
+        if not (folder.startswith('"') and folder.endswith('"')):
+            folder = '"' + folder.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        check_imap(mail.select(folder), "SELECT")
+        yield mail
+    finally:
+        try:
+            # CLOSE may expunge deleted emails; LOGOUT does not.
+            mail.logout()
+        except (OSError, imaplib.IMAP4.error):
+            LOG.warning("Не удалось штатно закрыть соединение IMAP")
+            try:
+                mail.shutdown()
+            except (OSError, imaplib.IMAP4.error):
+                pass
 
-        typ, data = mail.select(folder)
-        if typ == 'OK':
-            print(f"✅ Выбрана папка '{folder}'")
-        else:
-            print(f"❌ Не удалось выбрать папку '{folder}'")
 
-        return mail
-    except Exception as e:
-        print(f"❌ Ошибка подключения: {e}")
-        return None
+def get_uidvalidity(mail):
+    _, data = mail.response("UIDVALIDITY")
+    if not data or not isinstance(data[0], bytes) or not data[0].isdigit():
+        raise MailboxError("IMAP не вернул UIDVALIDITY")
+    return data[0].decode("ascii")
 
-def find_unread_email(mail):
-    typ, data = mail.search(None, 'UNSEEN')
-    mail_ids = data[0].split()
 
-    if not mail_ids:
-        print("⏳ Нет непрочитанных писем, ждём...")
-        return None
+def find_unread_emails(mail):
+    data = check_imap(mail.uid("SEARCH", None, "UNSEEN"), "UID SEARCH")
+    if not data or not isinstance(data[0], bytes):
+        raise MailboxError("Некорректный результат UID SEARCH")
+    return data[0].split()
 
-    latest_email_id = mail_ids[-1]
-    typ, msg_data = mail.fetch(latest_email_id, '(RFC822)')
-    raw_email = msg_data[0][1]
-    msg = email.message_from_bytes(raw_email)
 
-    print("✅ Непрочитанное письмо найдено!")
-    print(f"From: {msg['From']}")
-    print(f"Subject: {msg['Subject']}")
+def fetch_email(mail, uid):
+    # Unlike RFC822, BODY.PEEK does not set the Seen flag.
+    data = check_imap(mail.uid("FETCH", uid, "(BODY.PEEK[])"), "UID FETCH")
+    for item in data:
+        if isinstance(item, tuple) and isinstance(item[1], bytes):
+            return email.message_from_bytes(item[1])
+    raise MailboxError("IMAP не вернул тело письма")
 
-    return msg
 
-def extract_pdf_from_msg(msg, readable_subject, original_subject):
+def mark_seen(mail, uid):
+    check_imap(mail.uid("STORE", uid, "+FLAGS.SILENT", r"(\Seen)"), "UID STORE")
+
+
+def decode_mime_str(value):
+    if not value:
+        return ""
+    try:
+        fragments = decode_header(value)
+    except (ValueError, email.errors.HeaderParseError):
+        return str(value)
+    result = []
+    for fragment, encoding in fragments:
+        if isinstance(fragment, bytes):
+            try:
+                fragment = fragment.decode(encoding or "utf-8", errors="replace")
+            except LookupError:
+                fragment = fragment.decode("utf-8", errors="replace")
+        result.append(fragment)
+    return "".join(result)
+
+
+def extract_pdf_from_msg(msg, original_subject):
     for part in msg.walk():
-        if part.get_content_maintype() == 'multipart':
+        if part.is_multipart():
             continue
-        if part.get_content_subtype() != 'pdf':
+        filename = decode_mime_str(part.get_filename())
+        if part.get_content_type() != "application/pdf" and not filename.lower().endswith(".pdf"):
             continue
-
-        filename = part.get_filename()
-        if filename:
-            match = re.search(r'(0[1-9]|1[0-2])\D(\d{2,4})', original_subject)
-            if match:
-                month_num = match.group(1)
-                year = match.group(2)
-                if len(year) == 2:
-                    year = f"20{year}"
-                date_suffix = f"{month_num}.{year}"
-            else:
-                date_suffix = "unknown"
-
-            new_filename = f"rlist_{date_suffix}.pdf"
-            filepath = os.path.join(os.getcwd(), new_filename)
-            with open(filepath, 'wb') as f:
-                f.write(part.get_payload(decode=True))
-            print(f"✅ PDF сохранён: {filepath}")
-            return filepath
-
-    print("❌ PDF в письме не найден")
+        pdf = part.get_payload(decode=True)
+        if not pdf:
+            continue
+        match = re.search(r"(0[1-9]|1[0-2])\D(\d{2,4})", original_subject)
+        suffix = "unknown"
+        if match:
+            month, year = match.groups()
+            if len(year) == 2:
+                year = "20" + year
+            suffix = f"{month}.{year}"
+        return f"rlist_{suffix}.pdf", pdf
     return None
+
 
 def extract_sum_from_line(words_sorted):
     candidate_words = [text for _, text in words_sorted[-3:]]
-    combined = ''.join(candidate_words)
-    cleaned = re.sub(r'[^\d\.\-]', '', combined)
-    cleaned = cleaned.strip('.')
-
+    cleaned = re.sub(r"[^\d\.\-]", "", "".join(candidate_words)).strip(".")
     if not cleaned:
         return None
-
-    if cleaned.count('.') > 1:
-        parts = cleaned.split('.')
-        cleaned = parts[0] + '.' + ''.join(parts[1:])
-
-    if re.fullmatch(r'-?\d+\.?\d*', cleaned):
+    if cleaned.count(".") > 1:
+        parts = cleaned.split(".")
+        cleaned = parts[0] + "." + "".join(parts[1:])
+    if re.fullmatch(r"-?\d+\.?\d*", cleaned):
         return cleaned
     return None
 
-def decode_mime_str(s):
-    decoded_fragments = decode_header(s)
-    decoded_str = ""
-    for fragment, encoding in decoded_fragments:
-        if isinstance(fragment, bytes):
-            if encoding:
-                decoded_str += fragment.decode(encoding)
-            else:
-                decoded_str += fragment.decode('utf-8', errors='ignore')
-        else:
-            decoded_str += fragment
-    return decoded_str
+
+def extract_amount(pdf):
+    # Keep the existing pay-slip extraction algorithm, but always close the PDF.
+    to_pay = None
+    with fitz.open(stream=pdf, filetype="pdf") as doc:
+        for page in doc:
+            lines = {}
+            for word in page.get_text("words"):
+                x0, y0, text = word[0], word[1], word[4]
+                lines.setdefault(round(y0, -1), []).append((x0, text))
+            for y in sorted(lines):
+                words_sorted = sorted(lines[y], key=lambda word: word[0])
+                line = " ".join(text.strip() for _, text in words_sorted)
+                if "РАБОТНИКУ:" in line:
+                    amount = extract_sum_from_line(words_sorted)
+                    if amount is not None:
+                        to_pay = amount
+    return to_pay
+
 
 def convert_month_to_text(subject):
     months = {
-        '01': 'Январь', '02': 'Февраль', '03': 'Март', '04': 'Апрель',
-        '05': 'Май', '06': 'Июнь', '07': 'Июль', '08': 'Август',
-        '09': 'Сентябрь', '10': 'Октябрь', '11': 'Ноябрь', '12': 'Декабрь'
+        "01": "Январь", "02": "Февраль", "03": "Март", "04": "Апрель",
+        "05": "Май", "06": "Июнь", "07": "Июль", "08": "Август",
+        "09": "Сентябрь", "10": "Октябрь", "11": "Ноябрь", "12": "Декабрь",
     }
-
-    match = re.search(r'(0[1-9]|1[0-2])\D(\d{2,4})', subject)
+    match = re.search(r"(0[1-9]|1[0-2])\D(\d{2,4})", subject)
     if match:
-        month_num = match.group(1)
-        year = match.group(2)
-        month_name = months.get(month_num)
-        if month_name:
-            if len(year) == 2:
-                year = f"20{year}"
-            return f"{month_name} {year}"
+        month, year = match.groups()
+        if len(year) == 2:
+            year = "20" + year
+        return f"{months[month]} {year}"
     return subject
 
-def send_to_telegram(config, readable_subject, to_pay, pdf_path):
-    bot_token = config['bot_token']
-    chat_id = config['chat_id']
 
-    text_message = f"""
-📊 Расчетный лист за <b>{readable_subject}</b>
-<tg-spoiler>    К ВЫПЛАТЕ:              {to_pay or '—'}</tg-spoiler>
-"""
-    text_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    text_payload = {
-        'chat_id': chat_id,
-        'text': text_message,
-        'parse_mode': 'HTML'
-    }
+class DeliveryError(Exception):
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def send_to_telegram(config, readable_subject, to_pay, filename, pdf):
+    # A single bot API call prevents partial delivery (text sent, PDF failed).
+    subject = html.escape(readable_subject[:500])
+    amount = html.escape((to_pay or "—")[:100])
+    caption = (
+        f"📊 Расчетный лист за <b>{subject}</b>\n"
+        f"<tg-spoiler>    К ВЫПЛАТЕ:              {amount}</tg-spoiler>"
+    )
+    url = f"https://api.telegram.org/bot{config['bot_token']}/sendDocument"
     try:
-        response = requests.post(text_url, data=text_payload)
-        if response.status_code == 200:
-            print("✅ Текстовое сообщение отправлено в Telegram")
-        else:
-            print(f"❌ Ошибка отправки текста в Telegram: {response.text}")
-            return
-    except Exception as e:
-        print(f"❌ Ошибка при отправке текста: {e}")
-        return
+        response = requests.post(
+            url,
+            data={"chat_id": config["chat_id"], "caption": caption, "parse_mode": "HTML"},
+            files={"document": (filename, pdf, "application/pdf")},
+            timeout=TELEGRAM_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        # requests exceptions can contain the URL with the bot token.
+        raise DeliveryError(f"Сетевая ошибка Telegram: {type(exc).__name__}") from None
 
-    pdf_url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
     try:
-        with open(pdf_path, 'rb') as f:
-            files = {'document': f}
-            pdf_payload = {
-                'chat_id': chat_id
-            }
-            response = requests.post(pdf_url, data=pdf_payload, files=files)
-    except Exception as e:
-        print(f"❌ Ошибка при открытии/отправке PDF: {e}")
+        result = response.json()
+    except ValueError:
+        result = {}
+    if response.status_code == 200 and isinstance(result, dict) and result.get("ok") is True:
         return
+    delay = RETRY_INTERVAL if response.status_code == 429 else 0
+    if isinstance(result, dict):
+        parameters = result.get("parameters")
+        if isinstance(parameters, dict):
+            retry_after = parameters.get("retry_after")
+            if type(retry_after) is int and retry_after > 0:
+                delay = retry_after
+    raise DeliveryError(f"Telegram не подтвердил отправку (HTTP {response.status_code})", delay)
 
-    if response.status_code == 200:
-        print("✅ PDF отправлен в Telegram")
-        time.sleep(1)
+
+class DeliveryStore:
+    """Remember confirmed deliveries across container restarts and IMAP errors."""
+
+    def __init__(self, db):
+        self.db = db
+        with self.db:
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS delivered (
+                    account TEXT NOT NULL, folder TEXT NOT NULL,
+                    uidvalidity TEXT NOT NULL, uid TEXT NOT NULL,
+                    PRIMARY KEY (account, folder, uidvalidity, uid)
+                )
+            """)
+
+    def contains(self, key):
+        return self.db.execute(
+            "SELECT 1 FROM delivered WHERE account=? AND folder=? AND uidvalidity=? AND uid=?",
+            key,
+        ).fetchone() is not None
+
+    def remember(self, key):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO delivered VALUES (?, ?, ?, ?)", key)
+
+
+class Poller:
+    def __init__(self, config, delivered):
+        self.config = config
+        self.delivered = delivered
+        self.skipped = set()
+        self.retries = {}
+        self.telegram_retry_at = 0
+
+    def poll(self):
+        with connect_mail(self.config) as mail:
+            self.process_mailbox(mail)
+
+    def process_mailbox(self, mail):
+        scope = (self.config["email"], self.config["folder"], get_uidvalidity(mail))
+        uids = find_unread_emails(mail)
+        keys = {(*scope, uid.decode("ascii")) for uid in uids}
+        # Discard transient state for emails that are no longer unread, or when
+        # UIDVALIDITY has changed.
+        self.skipped.intersection_update(keys)
+        self.retries = {key: value for key, value in self.retries.items() if key in keys}
+
+        for uid in uids:
+            key = (*scope, uid.decode("ascii"))
+            if self.delivered.contains(key):
+                # If STORE failed after Telegram succeeded, retry only STORE.
+                mark_seen(mail, uid)
+                self.retries.pop(key, None)
+                continue
+            if key in self.skipped:
+                continue
+            attempts, next_attempt = self.retries.get(key, (0, 0))
+            if time.monotonic() < max(next_attempt, self.telegram_retry_at):
+                continue
+            msg = fetch_email(mail, uid)
+            try:
+                subject = decode_mime_str(msg["Subject"])
+                attachment = extract_pdf_from_msg(msg, subject)
+            except Exception as exc:
+                self.defer(key, attempts, f"Ошибка обработки письма: {type(exc).__name__}")
+                continue
+            if not attachment:
+                # Leave unrelated emails unread, but do not fetch them every poll.
+                self.skipped.add(key)
+                self.retries.pop(key, None)
+                LOG.info("UID %s: PDF не найден, письмо оставлено непрочитанным", key[-1])
+                continue
+            filename, pdf = attachment
+            try:
+                amount = extract_amount(pdf)
+            except Exception as exc:
+                # A password-protected or malformed document must not stop other mail.
+                LOG.warning("UID %s: не удалось извлечь сумму (%s)", key[-1], type(exc).__name__)
+                amount = None
+            try:
+                send_to_telegram(self.config, convert_month_to_text(subject) or "Без темы",
+                                 amount, filename, pdf)
+            except DeliveryError as exc:
+                self.defer(key, attempts, str(exc), exc.retry_after)
+                if exc.retry_after:
+                    self.telegram_retry_at = time.monotonic() + exc.retry_after
+                continue
+            # Commit the successful delivery before touching IMAP flags.
+            self.delivered.remember(key)
+            self.retries.pop(key, None)
+            mark_seen(mail, uid)
+            LOG.info("UID %s: PDF отправлен, письмо отмечено прочитанным", key[-1])
+
+    def defer(self, key, attempts, reason, retry_after=0):
+        delay = max(retry_after, min(RETRY_INTERVAL * 2 ** min(attempts, 4), MAX_RETRY_INTERVAL))
+        self.retries[key] = (attempts + 1, time.monotonic() + delay)
+        LOG.warning("UID %s: %s. Повтор через %s сек.", key[-1], reason, delay)
+
+
+def run(poller, sleep=time.sleep):
+    failures = 0
+    last_heartbeat = None
+    while True:
         try:
-            os.remove(pdf_path)
-            print(f"🗑️ PDF файл удалён: {pdf_path}")
-        except Exception as e:
-            print(f"❌ Ошибка при удалении файла: {e}")
-    else:
-        print(f"❌ Ошибка отправки PDF в Telegram: {response.text}")
+            poller.poll()
+        except Exception as exc:
+            # Reconnect on the next iteration instead of exiting after an IMAP,
+            # network or unexpected processing error. Avoid logging sensitive URLs.
+            delay = min(RETRY_INTERVAL * 2 ** min(failures, 4), MAX_RETRY_INTERVAL)
+            failures += 1
+            detail = str(exc) if isinstance(exc, MailboxError) else type(exc).__qualname__
+            LOG.error("Ошибка цикла (%s), повтор через %s сек.", detail, delay)
+        else:
+            failures = 0
+            delay = POLL_INTERVAL
+            now = time.monotonic()
+            if last_heartbeat is None or now - last_heartbeat >= 300:
+                LOG.info("Проверка почты выполнена, бот продолжает работу")
+                last_heartbeat = now
+        sleep(delay)
+
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     config = load_config()
-    while True:
-        mail = connect_mail()
-        if not mail:
-            print("❌ Не удалось подключиться к почте, ждём 30 секунд...")
-            time.sleep(30)
-            continue
+    state_dir = Path(os.environ.get("RLISTS_STATE_DIR", "state"))
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(state_dir / "deliveries.sqlite3")) as db:
+        LOG.info("Бот запущен. Интервал проверки почты: %s сек.", POLL_INTERVAL)
+        run(Poller(config, DeliveryStore(db)))
 
-        msg = find_unread_email(mail)
-        if msg:
-            original_subject = decode_mime_str(msg['Subject'])
-            readable_subject = convert_month_to_text(original_subject)
-            pdf_path = extract_pdf_from_msg(msg, readable_subject, original_subject)
-            if pdf_path:
-                doc = fitz.open(pdf_path)
-                to_pay = None
-
-                for page_num in range(doc.page_count):
-                    page = doc.load_page(page_num)
-                    words = page.get_text("words")
-
-                    lines = {}
-                    for w in words:
-                        x0, y0, x1, y1, text = w[0], w[1], w[2], w[3], w[4]
-                        y_key = round(y0, -1)
-                        if y_key not in lines:
-                            lines[y_key] = []
-                        lines[y_key].append((x0, text))
-
-                    for y in sorted(lines.keys()):
-                        words_sorted = sorted(lines[y], key=lambda w: w[0])
-                        texts = [t.strip() for _, t in words_sorted]
-                        line_str = ' '.join(texts)
-
-                        if 'РАБОТНИКУ:' in line_str:
-                            to_pay = extract_sum_from_line(words_sorted)
-
-                doc.close()
-
-                print("\n" + "="*80)
-                print("🔍 ИЗВЛЕЧЁННОЕ:")
-                print("="*80)
-                print(f"К ВЫПЛАТЕ РАБОТНИКУ:      {to_pay}")
-
-                send_to_telegram(config, readable_subject, to_pay, pdf_path)
-
-            else:
-                print("❌ PDF не найден, задача завершена без отправки.")
-
-            mail.close()
-            mail.logout()
-            print("✅ Задача завершена, контейнер останавливается.")
-            break  # <<< ВАЖНО: выходим из цикла, чтобы завершить программу
-        else:
-            mail.close()
-            mail.logout()
-            print("⏳ Нет непрочитанных писем, проверим снова через 10 секунд...")
-            time.sleep(10)
 
 if __name__ == "__main__":
     main()
