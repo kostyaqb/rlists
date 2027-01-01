@@ -1,0 +1,6 @@
+.git
+config.json
+state/
+rlist_*.pdf
+**/__pycache__/
+.venv/
